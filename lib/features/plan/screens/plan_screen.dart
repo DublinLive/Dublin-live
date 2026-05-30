@@ -95,47 +95,101 @@ class _PlanScreenState extends State<PlanScreen> {
     setState(() { _destination = null; _showSuggestions = true; });
     _debounce?.cancel();
     if (q.length < 2) return;
+    final normalized = _normalizeEircode(q);
     _debounce =
-        Timer(const Duration(milliseconds: 350), () => _geocode(q));
+        Timer(const Duration(milliseconds: 350), () => _geocode(normalized));
   }
+
+  static String _normalizeEircode(String q) {
+    final clean = q.replaceAll(' ', '');
+    final m = RegExp(r'^([A-Za-z]\d{2})([A-Za-z0-9]{4})$').firstMatch(clean);
+    if (m != null) return '${m.group(1)!.toUpperCase()} ${m.group(2)!.toUpperCase()}';
+    return q;
+  }
+
+  static bool _isEircode(String q) =>
+      RegExp(r'^[A-Za-z]\d{2}\s[A-Za-z0-9]{4}$').hasMatch(q.trim());
 
   Future<void> _geocode(String q) async {
     setState(() => _searching = true);
     try {
-      final token = dotenv.env['MAPBOX_ACCESS_TOKEN'] ?? '';
-      final uri = Uri.parse(
-        'https://api.mapbox.com/geocoding/v5/mapbox.places/'
-        '${Uri.encodeComponent(q)}.json'
-        '?access_token=$token'
-        '&country=ie'
-        '&bbox=-6.8,53.0,-5.8,53.8'
-        '&limit=6'
-        '&types=address,place,poi,postcode',
-      );
-      final resp = await http.get(uri).timeout(const Duration(seconds: 8));
-      if (!mounted) return;
-      if (resp.statusCode == 200) {
-        final body = jsonDecode(resp.body) as Map<String, dynamic>;
-        final features =
-            (body['features'] as List).cast<Map<String, dynamic>>();
-        setState(() {
-          _suggestions = features.map((f) {
-            final c = (f['center'] as List).cast<num>();
-            return _Place(
-              name: f['place_name'] as String,
-              shortName: (f['text'] as String?) ??
-                  (f['place_name'] as String).split(',').first,
-              lat: c[1].toDouble(),
-              lng: c[0].toDouble(),
-            );
-          }).toList();
-          _searching = false;
-        });
+      if (_isEircode(q)) {
+        await _geocodeEircodeWithHere(q);
       } else {
-        setState(() { _suggestions = []; _searching = false; });
+        await _geocodeWithMapbox(q);
       }
     } catch (_) {
       if (mounted) setState(() { _suggestions = []; _searching = false; });
+    }
+  }
+
+  Future<void> _geocodeEircodeWithHere(String q) async {
+    final key = dotenv.env['HERE_API_KEY'] ?? '';
+    if (key.isEmpty || key == 'YOUR_KEY_HERE') return _geocodeWithMapbox(q);
+    final uri = Uri.parse(
+      'https://geocode.search.hereapi.com/v1/geocode'
+      '?q=${Uri.encodeComponent(q)}'
+      '&in=countryCode:IRL'
+      '&limit=5'
+      '&apiKey=$key',
+    );
+    final resp = await http.get(uri).timeout(const Duration(seconds: 8));
+    if (!mounted) return;
+    if (resp.statusCode == 200) {
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      final items = (body['items'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+      if (items.isEmpty) return _geocodeWithMapbox(q);
+      setState(() {
+        _suggestions = items.map((item) {
+          final pos = item['position'] as Map<String, dynamic>;
+          final addr = item['address'] as Map<String, dynamic>?;
+          final label = addr?['label'] as String? ?? item['title'] as String? ?? q;
+          final short = (item['title'] as String?) ?? label.split(',').first;
+          return _Place(
+            name: label,
+            shortName: short,
+            lat: (pos['lat'] as num).toDouble(),
+            lng: (pos['lng'] as num).toDouble(),
+          );
+        }).toList();
+        _searching = false;
+      });
+    } else {
+      await _geocodeWithMapbox(q);
+    }
+  }
+
+  Future<void> _geocodeWithMapbox(String q) async {
+    final token = dotenv.env['MAPBOX_ACCESS_TOKEN'] ?? '';
+    final uri = Uri.parse(
+      'https://api.mapbox.com/geocoding/v5/mapbox.places/'
+      '${Uri.encodeComponent(q)}.json'
+      '?access_token=$token'
+      '&country=ie'
+      '&bbox=-6.8,53.0,-5.8,53.8'
+      '&limit=6'
+      '&types=address,place,poi,postcode',
+    );
+    final resp = await http.get(uri).timeout(const Duration(seconds: 8));
+    if (!mounted) return;
+    if (resp.statusCode == 200) {
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      final features = (body['features'] as List).cast<Map<String, dynamic>>();
+      setState(() {
+        _suggestions = features.map((f) {
+          final c = (f['center'] as List).cast<num>();
+          return _Place(
+            name: f['place_name'] as String,
+            shortName: (f['text'] as String?) ??
+                (f['place_name'] as String).split(',').first,
+            lat: c[1].toDouble(),
+            lng: c[0].toDouble(),
+          );
+        }).toList();
+        _searching = false;
+      });
+    } else {
+      setState(() { _suggestions = []; _searching = false; });
     }
   }
 

@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
-import '../../../core/constants/app_colors.dart';
 import '../../../core/theme/app_theme_ext.dart';
 import '../../../models/vehicle_position.dart';
+import '../../../providers/favourites_provider.dart';
 import '../../../providers/vehicles_provider.dart';
+
+String _displayLabel(String routeId) {
+  final parts = routeId.trim().split(RegExp(r'\s+'));
+  return parts.length >= 2 ? parts[1] : parts[0];
+}
 
 class RouteDetailScreen extends ConsumerWidget {
   final String routeId;
@@ -14,6 +18,8 @@ class RouteDetailScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final vehiclesAsync = ref.watch(vehiclesProvider);
+
+    final isFavourite = ref.watch(favouritesProvider).contains(routeId);
 
     return vehiclesAsync.when(
       data: (all) {
@@ -37,9 +43,7 @@ class RouteDetailScreen extends ConsumerWidget {
                       borderRadius: BorderRadius.circular(7),
                     ),
                     child: Text(
-                      routeId.length > 6
-                          ? routeId.substring(0, 6)
-                          : routeId,
+                      _displayLabel(routeId),
                       style: const TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.bold,
@@ -49,9 +53,20 @@ class RouteDetailScreen extends ConsumerWidget {
                   ),
                   const SizedBox(width: 10),
                 ],
-                Text(routeId),
+                Text(_displayLabel(routeId)),
               ],
             ),
+            actions: [
+              IconButton(
+                icon: Icon(
+                  isFavourite ? Icons.star_rounded : Icons.star_outline_rounded,
+                  color: isFavourite ? Colors.amber : null,
+                ),
+                tooltip: isFavourite ? 'Remove from saved' : 'Save route',
+                onPressed: () =>
+                    ref.read(favouritesProvider.notifier).toggle(routeId),
+              ),
+            ],
           ),
           body: vehicles.isEmpty
               ? const _EmptyState()
@@ -59,13 +74,37 @@ class RouteDetailScreen extends ConsumerWidget {
         );
       },
       loading: () => Scaffold(
-        appBar: AppBar(title: Text(routeId)),
+        appBar: AppBar(
+          title: Text(_displayLabel(routeId)),
+          actions: [
+            IconButton(
+              icon: Icon(
+                isFavourite ? Icons.star_rounded : Icons.star_outline_rounded,
+                color: isFavourite ? Colors.amber : null,
+              ),
+              onPressed: () =>
+                  ref.read(favouritesProvider.notifier).toggle(routeId),
+            ),
+          ],
+        ),
         body: Center(
           child: CircularProgressIndicator(color: context.primaryColor),
         ),
       ),
       error: (_, __) => Scaffold(
-        appBar: AppBar(title: Text(routeId)),
+        appBar: AppBar(
+          title: Text(_displayLabel(routeId)),
+          actions: [
+            IconButton(
+              icon: Icon(
+                isFavourite ? Icons.star_rounded : Icons.star_outline_rounded,
+                color: isFavourite ? Colors.amber : null,
+              ),
+              onPressed: () =>
+                  ref.read(favouritesProvider.notifier).toggle(routeId),
+            ),
+          ],
+        ),
         body: Center(
           child: Text('Could not load vehicles',
               style: TextStyle(color: context.textSecondary)),
@@ -94,7 +133,6 @@ class _VehicleList extends StatelessWidget {
 
     return CustomScrollView(
       slivers: [
-        SliverToBoxAdapter(child: _JourneyPlannerCard(routeId: routeId)),
         SliverToBoxAdapter(child: _SummaryCard(vehicles: vehicles)),
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
@@ -275,26 +313,25 @@ class _VehicleTile extends StatelessWidget {
             Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: speedColor.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                        color: speedColor.withValues(alpha: 0.4)),
-                  ),
-                  child: Text(
-                    isMoving && speed != null
-                        ? '${speed.round()} km/h'
-                        : 'Stationary',
-                    style: TextStyle(
-                      color: speedColor,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
+                if (isMoving && speed != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: speedColor.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                          color: speedColor.withValues(alpha: 0.4)),
+                    ),
+                    child: Text(
+                      '${speed.round()} km/h',
+                      style: TextStyle(
+                        color: speedColor,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
-                ),
                 if (dir != null) ...[
                   const SizedBox(height: 4),
                   Row(
@@ -339,66 +376,6 @@ class _BearingArrow extends StatelessWidget {
         Icons.navigation,
         size: 11,
         color: context.textSecondary,
-      ),
-    );
-  }
-}
-
-// ── Journey planner card ─────────────────────────────────────────────────────
-
-class _JourneyPlannerCard extends StatelessWidget {
-  final String routeId;
-  const _JourneyPlannerCard({required this.routeId});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-      child: InkWell(
-        onTap: () => context.push(
-          '/routes/${Uri.encodeComponent(routeId)}/journey',
-        ),
-        borderRadius: BorderRadius.circular(12),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-          decoration: BoxDecoration(
-            color: AppColors.primary.withValues(alpha: 0.08),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: AppColors.primary.withValues(alpha: 0.35),
-            ),
-          ),
-          child: Row(
-            children: [
-              const Icon(Icons.directions_transit_rounded,
-                  color: AppColors.primary, size: 22),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Plan a Journey',
-                      style: TextStyle(
-                        color: context.textPrimary,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 14,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      'My location → set your destination',
-                      style: TextStyle(
-                          color: context.textSecondary, fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
-              Icon(Icons.chevron_right_rounded,
-                  color: context.textSecondary, size: 20),
-            ],
-          ),
-        ),
       ),
     );
   }

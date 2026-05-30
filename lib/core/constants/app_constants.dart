@@ -11,7 +11,7 @@ class AppConstants {
   static const double minZoom = 8.0;
 
   // GTFS-RT refresh cadence — keep well under TFI's rate limit
-  static const Duration gtfsRefreshInterval = Duration(seconds: 60);
+  static const Duration gtfsRefreshInterval = Duration(seconds: 20);
   // Alerts poll is staggered 30s after vehicles to halve simultaneous requests
   static const Duration alertsInitialDelay = Duration(seconds: 30);
 

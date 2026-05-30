@@ -9,10 +9,13 @@ import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../core/theme/app_theme_ext.dart';
 import '../../../services/google_directions_service.dart';
+import 'transit_navigation_screen.dart';
 
 class JourneyResultScreen extends StatefulWidget {
   final double fromLat, fromLng, toLat, toLng;
   final String fromLabel, toLabel;
+  // When provided, skip the API call and use this result directly.
+  final JourneyResult? preloaded;
 
   const JourneyResultScreen({
     super.key,
@@ -22,6 +25,7 @@ class JourneyResultScreen extends StatefulWidget {
     required this.toLng,
     required this.fromLabel,
     required this.toLabel,
+    this.preloaded,
   });
 
   @override
@@ -40,26 +44,9 @@ class _JourneyResultScreenState extends State<JourneyResultScreen> {
   @override
   void initState() {
     super.initState();
-    _fetchDirections();
-  }
-
-  Future<void> _fetchDirections() async {
-    final result = await GoogleDirectionsService.getTransitDirections(
-      fromLat: widget.fromLat,
-      fromLng: widget.fromLng,
-      toLat: widget.toLat,
-      toLng: widget.toLng,
-    );
-    if (!mounted) return;
-    setState(() {
-      _journey = result;
+    if (widget.preloaded != null) {
+      _journey = widget.preloaded;
       _loading = false;
-      if (result == null) {
-        _error = 'Could not find a route. Please add your HERE API key.';
-      }
-    });
-    if (result != null && _map != null) {
-      await _drawOnMap(result);
     }
   }
 
@@ -67,6 +54,11 @@ class _JourneyResultScreenState extends State<JourneyResultScreen> {
 
   Future<void> _onMapCreated(MapboxMap controller) async {
     _map = controller;
+
+    final preset = context.isDark ? 'night' : 'day';
+    await controller.style.setStyleImportConfigProperty(
+        'basemap', 'lightPreset', preset);
+
     await controller.location.updateSettings(
       LocationComponentSettings(enabled: true, pulsingEnabled: true),
     );
@@ -170,7 +162,7 @@ class _JourneyResultScreenState extends State<JourneyResultScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final mapStyle = context.isDark ? MapboxStyles.DARK : MapboxStyles.LIGHT;
+    const mapStyle = MapboxStyles.STANDARD;
 
     return Scaffold(
       appBar: AppBar(
@@ -230,7 +222,11 @@ class _JourneyResultScreenState extends State<JourneyResultScreen> {
                   )
                 : _error != null
                     ? _ErrorView(message: _error!)
-                    : _JourneyView(journey: _journey!),
+                    : _JourneyView(
+                        journey: _journey!,
+                        fromLabel: widget.fromLabel,
+                        toLabel: widget.toLabel,
+                      ),
           ),
         ],
       ),
@@ -272,7 +268,9 @@ class _JourneyResultScreenState extends State<JourneyResultScreen> {
 
 class _JourneyView extends StatelessWidget {
   final JourneyResult journey;
-  const _JourneyView({required this.journey});
+  final String fromLabel;
+  final String toLabel;
+  const _JourneyView({required this.journey, required this.fromLabel, required this.toLabel});
 
   @override
   Widget build(BuildContext context) {
@@ -289,46 +287,84 @@ class _JourneyView extends StatelessWidget {
             border: Border.all(
                 color: context.primaryColor.withValues(alpha: 0.3)),
           ),
-          child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              Row(
                 children: [
-                  Text(
-                    journey.totalDurationText,
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        journey.totalDurationText,
+                        style: TextStyle(
+                          color: context.textPrimary,
+                          fontSize: 28,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        journey.totalDistanceText,
+                        style: TextStyle(
+                            color: context.textSecondary, fontSize: 13),
+                      ),
+                    ],
+                  ),
+                  const Spacer(),
+                  if (journey.departureTime != null &&
+                      journey.arrivalTime != null)
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          '${journey.departureTime} → ${journey.arrivalTime}',
+                          style: TextStyle(
+                            color: context.textPrimary,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Text('Depart now',
+                            style: TextStyle(
+                                color: context.textSecondary,
+                                fontSize: 12)),
+                      ],
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => TransitNavigationScreen(
+                        journey: journey,
+                        fromLabel: fromLabel,
+                        toLabel: toLabel,
+                      ),
+                    ),
+                  ),
+                  icon: const Icon(Icons.navigation_rounded,
+                      color: Colors.white, size: 18),
+                  label: const Text(
+                    'Start Journey',
                     style: TextStyle(
-                      color: context.textPrimary,
-                      fontSize: 28,
+                      color: Colors.white,
+                      fontSize: 15,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
-                  Text(
-                    journey.totalDistanceText,
-                    style: TextStyle(
-                        color: context.textSecondary, fontSize: 13),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.primary,
+                    padding: const EdgeInsets.symmetric(vertical: 13),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12)),
+                    elevation: 0,
                   ),
-                ],
-              ),
-              const Spacer(),
-              if (journey.departureTime != null &&
-                  journey.arrivalTime != null)
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Text(
-                      '${journey.departureTime} → ${journey.arrivalTime}',
-                      style: TextStyle(
-                        color: context.textPrimary,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    Text('Depart now',
-                        style: TextStyle(
-                            color: context.textSecondary,
-                            fontSize: 12)),
-                  ],
                 ),
+              ),
             ],
           ),
         ),
@@ -698,34 +734,6 @@ class _ErrorView extends StatelessWidget {
               textAlign: TextAlign.center,
               style: TextStyle(
                   color: context.textSecondary, fontSize: 14),
-            ),
-            const SizedBox(height: 24),
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: context.cardColor,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: context.borderColor),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('To enable journey planning:',
-                      style: TextStyle(
-                          color: context.textPrimary,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 13)),
-                  const SizedBox(height: 8),
-                  Text(
-                    '1. Go to developer.here.com\n'
-                    '2. Sign up free (no card needed)\n'
-                    '3. Create a project → get API key\n'
-                    '4. Add it to .env as HERE_API_KEY',
-                    style: TextStyle(
-                        color: context.textSecondary, fontSize: 12, height: 1.7),
-                  ),
-                ],
-              ),
             ),
           ],
         ),

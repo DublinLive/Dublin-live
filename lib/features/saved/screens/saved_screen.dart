@@ -7,14 +7,17 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 
+import 'package:geolocator/geolocator.dart' as geo;
+
 import '../../../core/constants/app_colors.dart';
 import '../../../core/theme/app_theme_ext.dart';
 import '../../../models/route_type.dart';
 import '../../../providers/favourites_provider.dart';
-import '../../../providers/leap_card_provider.dart';
+import '../../../providers/map_route_filter_provider.dart';
 import '../../../providers/notification_prefs_provider.dart';
 import '../../../providers/saved_locations_provider.dart';
 import '../../../providers/vehicles_provider.dart';
+import '../../routes/screens/journey_result_screen.dart';
 
 // Extracts the display label from a TFI route ID like "1 G2 a 0" → "G2"
 String _displayLabel(String routeId) {
@@ -37,10 +40,6 @@ class SavedScreen extends ConsumerWidget {
       body: ListView(
         padding: const EdgeInsets.only(bottom: 32),
         children: [
-          // ── Leap Card ────────────────────────────────────────────────────
-          const _SectionHeader('LEAP CARD'),
-          const _LeapCardCard(),
-
           // ── My Locations ────────────────────────────────────────────────
           const _SectionHeader('MY LOCATIONS'),
           Padding(
@@ -58,11 +57,15 @@ class SavedScreen extends ConsumerWidget {
                   icon: Icons.home_rounded,
                   label: 'Home',
                   location: notifier.home,
-                  onTap: () => _openLocationSearch(
-                    context,
-                    ref,
-                    slot: LocationSlot.home,
-                    title: 'Set Home',
+                  onTap: notifier.home != null
+                      ? () => _navigateTo(context, notifier.home!)
+                      : () => _openLocationSearch(
+                            context, ref,
+                            slot: LocationSlot.home, title: 'Set Home',
+                          ),
+                  onEdit: () => _openLocationSearch(
+                    context, ref,
+                    slot: LocationSlot.home, title: 'Set Home',
                   ),
                   onClear: notifier.home != null
                       ? () => notifier.removeSlot(LocationSlot.home)
@@ -73,11 +76,15 @@ class SavedScreen extends ConsumerWidget {
                   icon: Icons.work_rounded,
                   label: 'Work',
                   location: notifier.work,
-                  onTap: () => _openLocationSearch(
-                    context,
-                    ref,
-                    slot: LocationSlot.work,
-                    title: 'Set Work',
+                  onTap: notifier.work != null
+                      ? () => _navigateTo(context, notifier.work!)
+                      : () => _openLocationSearch(
+                            context, ref,
+                            slot: LocationSlot.work, title: 'Set Work',
+                          ),
+                  onEdit: () => _openLocationSearch(
+                    context, ref,
+                    slot: LocationSlot.work, title: 'Set Work',
                   ),
                   onClear: notifier.work != null
                       ? () => notifier.removeSlot(LocationSlot.work)
@@ -91,6 +98,7 @@ class SavedScreen extends ConsumerWidget {
                             icon: Icons.place_rounded,
                             label: loc.label,
                             location: loc,
+                            onTap: () => _navigateTo(context, loc),
                             onClear: () => notifier.remove(loc.id),
                           ),
                           if (loc != notifier.custom.last)
@@ -163,6 +171,12 @@ class SavedScreen extends ConsumerWidget {
                                 onRemove: () => ref
                                     .read(favouritesProvider.notifier)
                                     .toggle(id),
+                                onTrack: () {
+                                  ref
+                                      .read(mapRouteFilterProvider.notifier)
+                                      .state = id;
+                                  context.go('/map');
+                                },
                               ),
                               if (!isLast)
                                 Divider(
@@ -188,6 +202,67 @@ class SavedScreen extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  Future<void> _navigateTo(BuildContext context, SavedLocation loc) async {
+    var perm = await geo.Geolocator.checkPermission();
+    if (perm == geo.LocationPermission.denied) {
+      perm = await geo.Geolocator.requestPermission();
+    }
+    if (!context.mounted) return;
+    if (perm == geo.LocationPermission.denied ||
+        perm == geo.LocationPermission.deniedForever) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Location permission required')),
+      );
+      return;
+    }
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Row(children: [
+          SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+          ),
+          SizedBox(width: 12),
+          Text('Getting your location…'),
+        ]),
+        duration: Duration(seconds: 15),
+      ),
+    );
+
+    try {
+      final pos = await geo.Geolocator.getCurrentPosition(
+        locationSettings: const geo.LocationSettings(
+          accuracy: geo.LocationAccuracy.high,
+        ),
+      ).timeout(const Duration(seconds: 8));
+
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => JourneyResultScreen(
+            fromLat: pos.latitude,
+            fromLng: pos.longitude,
+            toLat: loc.lat,
+            toLng: loc.lng,
+            fromLabel: 'My Location',
+            toLabel: loc.label,
+          ),
+        ),
+      );
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not get your location. Try again.')),
+      );
+    }
   }
 
   Future<void> _openLocationSearch(
@@ -265,6 +340,7 @@ class _LocationTile extends StatelessWidget {
   final String label;
   final SavedLocation? location;
   final VoidCallback? onTap;
+  final VoidCallback? onEdit;
   final VoidCallback? onClear;
 
   const _LocationTile({
@@ -272,6 +348,7 @@ class _LocationTile extends StatelessWidget {
     required this.label,
     required this.location,
     this.onTap,
+    this.onEdit,
     this.onClear,
   });
 
@@ -309,11 +386,31 @@ class _LocationTile extends StatelessWidget {
               style: TextStyle(
                   color: context.textSecondary, fontSize: 12),
             ),
-      trailing: isSet && onClear != null
-          ? IconButton(
-              icon: Icon(Icons.close_rounded,
-                  color: context.textSecondary, size: 18),
-              onPressed: onClear,
+      trailing: isSet
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.directions_rounded,
+                    color: AppColors.primary, size: 18),
+                if (onEdit != null)
+                  IconButton(
+                    icon: Icon(Icons.edit_rounded,
+                        color: context.textSecondary, size: 16),
+                    onPressed: onEdit,
+                    tooltip: 'Change',
+                    padding: const EdgeInsets.all(8),
+                    constraints: const BoxConstraints(),
+                  ),
+                if (onClear != null)
+                  IconButton(
+                    icon: Icon(Icons.close_rounded,
+                        color: context.textSecondary, size: 16),
+                    onPressed: onClear,
+                    tooltip: 'Remove',
+                    padding: const EdgeInsets.all(8),
+                    constraints: const BoxConstraints(),
+                  ),
+              ],
             )
           : Icon(Icons.add_circle_outline_rounded,
               color: context.textSecondary, size: 20),
@@ -359,6 +456,7 @@ class _StarredRouteTile extends StatelessWidget {
   final VoidCallback onNotifToggle;
   final VoidCallback onTap;
   final VoidCallback onRemove;
+  final VoidCallback onTrack;
 
   const _StarredRouteTile({
     required this.routeId,
@@ -368,6 +466,7 @@ class _StarredRouteTile extends StatelessWidget {
     required this.onNotifToggle,
     required this.onTap,
     required this.onRemove,
+    required this.onTrack,
   });
 
   @override
@@ -411,172 +510,29 @@ class _StarredRouteTile extends StatelessWidget {
         children: [
           IconButton(
             icon: Icon(
+              Icons.map_rounded,
+              color: AppColors.primary,
+              size: 20,
+            ),
+            onPressed: onTrack,
+            tooltip: 'Track on Live Map',
+          ),
+          IconButton(
+            icon: Icon(
               isNotifEnabled
                   ? Icons.notifications_active_rounded
                   : Icons.notifications_none_rounded,
-              color: isNotifEnabled ? AppColors.primary : context.textSecondary,
+              color: isNotifEnabled ? Colors.orange : context.textSecondary,
               size: 20,
             ),
             onPressed: onNotifToggle,
-            tooltip: isNotifEnabled ? 'Disable alerts' : 'Enable delay alerts',
+            tooltip: isNotifEnabled ? 'Disable alerts' : 'Enable alerts',
           ),
           IconButton(
             icon: const Icon(Icons.star_rounded,
                 color: Colors.amber, size: 20),
             onPressed: onRemove,
             tooltip: 'Remove',
-          ),
-          Icon(Icons.chevron_right_rounded,
-              color: context.textSecondary, size: 18),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Leap Card card ───────────────────────────────────────────────────────────
-
-class _LeapCardCard extends ConsumerWidget {
-  const _LeapCardCard();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(leapCardProvider);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: GestureDetector(
-        onTap: () => _editBalance(context, ref, state.balance),
-        child: Container(
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [Color(0xFF1565C0), Color(0xFF0288D1)],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const Icon(Icons.credit_card_rounded,
-                      color: Colors.white70, size: 18),
-                  const SizedBox(width: 8),
-                  const Text(
-                    'Leap Card Balance',
-                    style: TextStyle(
-                        color: Colors.white70,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500),
-                  ),
-                  const Spacer(),
-                  Icon(Icons.edit_rounded, color: Colors.white54, size: 16),
-                ],
-              ),
-              const SizedBox(height: 12),
-              if (state.hasBalance) ...[
-                Text(
-                  '€${state.balance!.toStringAsFixed(2)}',
-                  style: TextStyle(
-                    color: state.isLow ? Colors.red[200] : Colors.white,
-                    fontSize: 36,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: -0.5,
-                  ),
-                ),
-                if (state.isLow)
-                  Container(
-                    margin: const EdgeInsets.only(top: 8),
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: Colors.red.withValues(alpha: 0.25),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                          color: Colors.red.withValues(alpha: 0.6), width: 1),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.warning_amber_rounded,
-                            color: Colors.redAccent, size: 14),
-                        const SizedBox(width: 5),
-                        Text(
-                          'Low balance — top up soon',
-                          style: TextStyle(
-                              color: Colors.red[200],
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500),
-                        ),
-                      ],
-                    ),
-                  ),
-                if (state.updatedAt != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    'Updated ${_timeAgo(state.updatedAt!)}',
-                    style: const TextStyle(
-                        color: Colors.white54, fontSize: 11),
-                  ),
-                ],
-              ] else
-                const Text(
-                  'Tap to add your balance',
-                  style: TextStyle(
-                      color: Colors.white60,
-                      fontSize: 16,
-                      fontStyle: FontStyle.italic),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  static String _timeAgo(DateTime t) {
-    final diff = DateTime.now().difference(t);
-    if (diff.inMinutes < 1) return 'just now';
-    if (diff.inHours < 1) return '${diff.inMinutes}m ago';
-    if (diff.inDays < 1) return '${diff.inHours}h ago';
-    return '${diff.inDays}d ago';
-  }
-
-  void _editBalance(BuildContext context, WidgetRef ref, double? current) {
-    final ctrl = TextEditingController(
-      text: current != null ? current.toStringAsFixed(2) : '',
-    );
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Update Leap Card Balance'),
-        content: TextField(
-          controller: ctrl,
-          keyboardType:
-              const TextInputType.numberWithOptions(decimal: true),
-          autofocus: true,
-          decoration: const InputDecoration(
-            prefixText: '€ ',
-            hintText: '0.00',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () {
-              final val =
-                  double.tryParse(ctrl.text.replaceAll(',', '.'));
-              if (val != null && val >= 0) {
-                ref.read(leapCardProvider.notifier).setBalance(val);
-              }
-              Navigator.pop(ctx);
-            },
-            child: const Text('Save'),
           ),
         ],
       ),

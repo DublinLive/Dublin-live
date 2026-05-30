@@ -76,4 +76,29 @@ class NotificationService {
   Future<void> cancelAlert(String routeLabel) async {
     await _plugin.cancel(routeLabel.hashCode);
   }
+
+  Future<void> showArrivalAlert({
+    required String routeLabel,
+    required String stopName,
+  }) async {
+    if (!_ready) return;
+    const androidDetails = AndroidNotificationDetails(
+      _channelId,
+      _channelName,
+      channelDescription: _channelDesc,
+      importance: Importance.max,
+      priority: Priority.max,
+      icon: '@mipmap/ic_launcher',
+    );
+    const iosDetails = DarwinNotificationDetails(
+      presentAlert: true,
+      presentSound: true,
+    );
+    await _plugin.show(
+      ('arrival_$routeLabel').hashCode.abs(),
+      '$routeLabel is approaching!',
+      'Bus arriving at $stopName — get ready to board!',
+      const NotificationDetails(android: androidDetails, iOS: iosDetails),
+    );
+  }
 }

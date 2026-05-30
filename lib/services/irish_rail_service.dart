@@ -72,24 +72,25 @@ class IrishRailService {
       else if (dir.contains('east')) bearing = 90;
       else if (dir.contains('west')) bearing = 270;
 
-      // Label: "D601 · Northbound" or just the train code
-      final label = direction.isNotEmpty ? '$code · $direction' : code;
+      // PublicMessage real format: "{code}\n{time} - {origin} to {dest} ({delay})\n{status}"
+      final destination = _extractDestination(message);
+      final delayText = _extractDelay(message);
 
-      // Extract delay from PublicMessage, e.g. "DART|D601|12:43|...|2 mins late"
-      String? extraLabel;
-      if (message.toLowerCase().contains('late')) {
-        final parts = message.split('|');
-        final delayPart = parts.lastWhere(
-          (p) => p.toLowerCase().contains('min'),
-          orElse: () => '',
-        );
-        if (delayPart.isNotEmpty) extraLabel = delayPart.trim();
-      }
+      // routeId includes destination so users can bookmark e.g. "DART Howth"
+      final routeId = destination != null ? 'DART $destination' : 'DART';
+
+      // Label: "D601 → Howth" or "D601 · Northbound" or just the code
+      final baseLabel = destination != null
+          ? '$code → $destination'
+          : direction.isNotEmpty
+              ? '$code · $direction'
+              : code;
+      final extraLabel = delayText;
 
       result.add(VehiclePosition(
         vehicleId: 'DART-$code',
-        vehicleLabel: extraLabel != null ? '$label ($extraLabel)' : label,
-        routeId: 'DART',
+        vehicleLabel: extraLabel != null ? '$baseLabel ($extraLabel)' : baseLabel,
+        routeId: routeId,
         latitude: lat,
         longitude: lng,
         bearing: bearing,
@@ -102,5 +103,32 @@ class IrishRailService {
   String? _field(String block, String tag) {
     final re = RegExp('<$tag>(.*?)</$tag>', dotAll: true);
     return re.firstMatch(block)?.group(1)?.trim();
+  }
+
+  // Real PublicMessage format:
+  //   "{code}\n{HH:MM} - {Origin} to {Destination} ({delay})\n{Current status}"
+  // e.g. "E928\n14:01 - Greystones to Howth (0 mins late)\nArrived Woodbrook..."
+  // Returns the terminal destination station name.
+  String? _extractDestination(String message) {
+    if (message.isEmpty) return null;
+    // Match "to {Destination}" where destination ends at "(" or newline or end
+    final m = RegExp(
+      r'\bto\s+([A-Za-z][A-Za-z\s\-]+?)(?=\s*\(|\n|$)',
+    ).firstMatch(message);
+    if (m == null) return null;
+    final dest = m.group(1)?.trim() ?? '';
+    if (dest.length < 2 || dest.length > 30) return null;
+    return dest;
+  }
+
+  // Extracts "X mins late" from PublicMessage.
+  String? _extractDelay(String message) {
+    final m = RegExp(
+      r'(\d+)\s*mins?\s*late',
+      caseSensitive: false,
+    ).firstMatch(message);
+    if (m == null) return null;
+    final mins = m.group(1) ?? '';
+    return mins == '0' ? null : '$mins mins late';
   }
 }
