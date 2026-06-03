@@ -9,11 +9,28 @@ class StopsService {
   StopsService._();
   static final StopsService instance = StopsService._();
 
-  static const _endpoint = 'https://overpass-api.de/api/interpreter';
+  // Mirrors tried in order. Some block without a real User-Agent or rate-limit
+  // aggressively — the failure cooldown below prevents hammering them.
+  static const _endpoints = [
+    'https://overpass.openstreetmap.fr/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+    'https://overpass-api.de/api/interpreter',
+  ];
+
+  static const _headers = {
+    'User-Agent': 'DublinLiveApp/1.0 (Flutter; contact@example.com)',
+    'Content-Type': 'application/x-www-form-urlencoded',
+  };
+
   static const _radiusMetres = 700;
 
-  // Cache rounded to ~55 m grid so tiny pans reuse results
+  // Cache rounded to ~55 m grid so tiny pans reuse results.
   final Map<String, List<BusStop>> _cache = {};
+
+  // Per-endpoint failure timestamps — skip an endpoint for 2 min after it errs.
+  final Map<String, DateTime> _endpointFailedAt = {};
+  static const _endpointCooldown = Duration(minutes: 2);
 
   String _cacheKey(double lat, double lng) =>
       '${(lat * 200).round()}_${(lng * 200).round()}';
@@ -23,25 +40,45 @@ class StopsService {
     if (_cache.containsKey(key)) return _cache[key]!;
 
     const r = _radiusMetres;
-    final query = '''
-[out:json][timeout:15];
-(
-  node["highway"="bus_stop"](around:$r,$lat,$lng);
-  node["public_transport"="platform"](around:$r,$lat,$lng);
-  node["public_transport"="stop_position"]["bus"="yes"](around:$r,$lat,$lng);
-  node["railway"="tram_stop"](around:$r,$lat,$lng);
-  node["railway"="station"](around:$r,$lat,$lng);
-);
-out body;
-''';
+    final query =
+        '[out:json][timeout:15];'
+        '('
+        'node["highway"="bus_stop"](around:$r,$lat,$lng);'
+        'node["public_transport"="platform"](around:$r,$lat,$lng);'
+        'node["public_transport"="stop_position"]["bus"="yes"](around:$r,$lat,$lng);'
+        'node["railway"="tram_stop"](around:$r,$lat,$lng);'
+        'node["railway"="station"](around:$r,$lat,$lng);'
+        ');out body;';
 
     try {
-      final response = await http.post(
-        Uri.parse(_endpoint),
-        body: {'data': query},
-      ).timeout(const Duration(seconds: 15));
+      http.Response? response;
+      final now = DateTime.now();
 
-      if (response.statusCode != 200) return [];
+      for (final endpoint in _endpoints) {
+        final failedAt = _endpointFailedAt[endpoint];
+        if (failedAt != null && now.difference(failedAt) < _endpointCooldown) {
+          continue; // still in cooldown — skip silently
+        }
+
+        try {
+          response = await http.post(
+            Uri.parse(endpoint),
+            headers: _headers,
+            body: query,
+          ).timeout(const Duration(seconds: 15));
+
+          if (response.statusCode == 200) break;
+
+          debugPrint('[Stops] $endpoint → ${response.statusCode}');
+          _endpointFailedAt[endpoint] = now;
+          response = null;
+        } catch (_) {
+          debugPrint('[Stops] $endpoint unreachable');
+          _endpointFailedAt[endpoint] = now;
+        }
+      }
+
+      if (response == null) return [];
 
       final json = jsonDecode(response.body) as Map<String, dynamic>;
       final elements = (json['elements'] as List).cast<Map<String, dynamic>>();
