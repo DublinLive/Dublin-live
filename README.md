@@ -36,5 +36,8 @@ open Runner.xcworkspace
 cd ..
 flutter devices
 
+### 5.1. To run it in a emulator
+open -a Simulator
+
 ### 6. Run on your iPhone
 flutter run
