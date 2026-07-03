@@ -15,12 +15,16 @@ import '../../../core/constants/app_constants.dart';
 import '../../../models/bus_stop.dart';
 import '../../../models/route_type.dart';
 import '../../../models/vehicle_position.dart';
+import '../../../providers/alerts_provider.dart';
 import '../../../providers/map_route_filter_provider.dart';
 import '../../../providers/notification_prefs_provider.dart';
+import '../../../providers/saved_locations_provider.dart';
 import '../../../providers/vehicles_provider.dart';
 import '../../../services/notification_service.dart';
 import '../../../services/stops_service.dart';
+import '../../routes/screens/journey_result_screen.dart';
 import '../widgets/filter_bar.dart';
+import '../widgets/search_sheet.dart';
 import '../widgets/stop_bottom_sheet.dart';
 import '../widgets/vehicle_bottom_sheet.dart';
 
@@ -60,6 +64,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
 
   bool _updating = false;
   bool _fetchingStops = false;
+  bool _alertsDismissed = false;
 
   final Map<String, bool> _imageCache = {};
 
@@ -213,6 +218,58 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
                     child: _AreaChip(name: _currentArea),
                   ),
+
+                // Disruption alerts banner
+                if (!_alertsDismissed)
+                  Consumer(
+                    builder: (ctx, ref, _) {
+                      final alerts = ref.watch(alertsProvider).valueOrNull;
+                      if (alerts == null) return const SizedBox.shrink();
+                      final delayed = alerts
+                          .where((a) => a.maxDelaySeconds >= 120)
+                          .toList();
+                      if (delayed.isEmpty) return const SizedBox.shrink();
+                      final worst = delayed.first;
+                      return GestureDetector(
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) => const _AlertsPageWrapper()),
+                        ),
+                        child: Container(
+                          margin: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 7),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFB71C1C),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.warning_amber_rounded,
+                                  color: Colors.white, size: 15),
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  '${delayed.length} route${delayed.length > 1 ? 's' : ''} delayed · ${worst.displayLabel} +${worst.maxDelayLabel}',
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                              GestureDetector(
+                                onTap: () =>
+                                    setState(() => _alertsDismissed = true),
+                                child: const Icon(Icons.close_rounded,
+                                    color: Colors.white70, size: 14),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
               ],
             ),
           ),
@@ -224,6 +281,18 @@ class _MapScreenState extends ConsumerState<MapScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                _MapFab(
+                  icon: Icons.search_rounded,
+                  tooltip: 'Search',
+                  onPressed: _showSearch,
+                ),
+                const SizedBox(height: 10),
+                _MapFab(
+                  icon: Icons.home_rounded,
+                  tooltip: 'Take me home',
+                  onPressed: _goHome,
+                ),
+                const SizedBox(height: 10),
                 _MapFab(
                   icon: Icons.my_location,
                   tooltip: 'My location',
@@ -640,6 +709,51 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     );
   }
 
+  void _showSearch() {
+    final vehicles = ref.read(vehiclesProvider).valueOrNull ?? [];
+    final stops = _annotationToStop.values.toList();
+    showGeneralDialog(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Search',
+      barrierColor: Colors.black87,
+      transitionDuration: const Duration(milliseconds: 220),
+      transitionBuilder: (ctx, anim, _, child) => FadeTransition(
+        opacity: anim,
+        child: SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0, -0.04),
+            end: Offset.zero,
+          ).animate(CurvedAnimation(parent: anim, curve: Curves.easeOutCubic)),
+          child: child,
+        ),
+      ),
+      pageBuilder: (ctx, _, __) => SearchSheet(
+        vehicles: vehicles,
+        stops: stops,
+        onRouteSelected: (routeId, lat, lng) {
+          ref.read(mapRouteFilterProvider.notifier).state = routeId;
+          _mapboxMap?.flyTo(
+            CameraOptions(
+              center: Point(coordinates: Position(lng, lat)),
+              zoom: 14.0,
+            ),
+            MapAnimationOptions(duration: 900),
+          );
+        },
+        onFlyTo: (lat, lng) {
+          _mapboxMap?.flyTo(
+            CameraOptions(
+              center: Point(coordinates: Position(lng, lat)),
+              zoom: 16.0,
+            ),
+            MapAnimationOptions(duration: 900),
+          );
+        },
+      ),
+    );
+  }
+
   List<VehiclePosition> _vehiclesNearStop(
       BusStop stop, List<VehiclePosition> vehicles) {
     const maxDistM = 600.0;
@@ -806,15 +920,30 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       if (annotation == null) continue;
 
       final seg = entry.value;
-      final rawT = now.difference(seg.startTime).inMilliseconds /
-          seg.durationMs.toDouble();
-      if (rawT >= 1.0) continue;
+      final elapsedMs = now.difference(seg.startTime).inMilliseconds;
+      final rawT = elapsedMs / seg.durationMs.toDouble();
 
-      final t = rawT.clamp(0.0, 1.0);
-      final ease = t * t * (3.0 - 2.0 * t);
+      double lat, lng;
 
-      double lat = seg.fromLat + (seg.toLat - seg.fromLat) * ease;
-      double lng = seg.fromLng + (seg.toLng - seg.fromLng) * ease;
+      if (rawT < 1.0) {
+        // Smoothstep lerp between last known positions
+        final ease = rawT * rawT * (3.0 - 2.0 * rawT);
+        lat = seg.fromLat + (seg.toLat - seg.fromLat) * ease;
+        lng = seg.fromLng + (seg.toLng - seg.fromLng) * ease;
+      } else {
+        // Lerp finished — dead-reckon forward at same speed so train doesn't
+        // freeze. Capped at 45s of extrapolation to avoid wandering too far.
+        final extraSecs =
+            math.min((elapsedMs - seg.durationMs) / 1000.0, 45.0);
+        final durationSecs = seg.durationMs / 1000.0;
+        final dLat = seg.toLat - seg.fromLat;
+        final dLng = seg.toLng - seg.fromLng;
+        final dist = math.sqrt(dLat * dLat + dLng * dLng);
+        if (dist < 1e-9) continue; // stationary — skip
+        final speed = dist / durationSecs; // degrees per second
+        lat = seg.toLat + (dLat / dist) * speed * extraSecs;
+        lng = seg.toLng + (dLng / dist) * speed * extraSecs;
+      }
 
       if (seg.routeType == RouteType.dart) {
         (lat, lng) = _snapToPolyline(lat, lng, _dartTrack);
@@ -1165,6 +1294,69 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     );
   }
 
+  // ── Take me home ────────────────────────────────────────────────────────────
+
+  Future<void> _goHome() async {
+    final home = ref.read(savedLocationsProvider.notifier).home;
+    if (home == null) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Set your home address in the Saved tab first'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    final permission = await geo.Geolocator.requestPermission();
+    if (permission == geo.LocationPermission.denied ||
+        permission == geo.LocationPermission.deniedForever) return;
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Row(children: [
+          SizedBox(
+            width: 16, height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+          ),
+          SizedBox(width: 12),
+          Text('Getting your location…'),
+        ]),
+        duration: Duration(seconds: 15),
+      ),
+    );
+
+    try {
+      final pos = await geo.Geolocator.getCurrentPosition(
+        locationSettings: const geo.LocationSettings(
+            accuracy: geo.LocationAccuracy.high),
+      ).timeout(const Duration(seconds: 8));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => JourneyResultScreen(
+            fromLat: pos.latitude,
+            fromLng: pos.longitude,
+            toLat: home.lat,
+            toLng: home.lng,
+            fromLabel: 'My Location',
+            toLabel: home.label,
+          ),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not get your location. Try again.')),
+      );
+    }
+  }
+
   // ── My location ─────────────────────────────────────────────────────────────
 
   Future<void> _goToMyLocation() async {
@@ -1227,6 +1419,133 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       }
     }
     return (bestLat, bestLng);
+  }
+}
+
+// ── Alerts page wrapper ─────────────────────────────────────────────────────
+// Thin scaffold so we can push AlertsScreen from the map without importing
+// it directly (avoids circular dependency with the shell router).
+
+class _AlertsPageWrapper extends StatelessWidget {
+  const _AlertsPageWrapper();
+
+  @override
+  Widget build(BuildContext context) {
+    // Lazy import to keep map_screen.dart clean
+    return Navigator(
+      onGenerateRoute: (_) => MaterialPageRoute(
+        builder: (_) => const _AlertsScreenEmbed(),
+      ),
+    );
+  }
+}
+
+// Inline minimal alerts screen so we don't need a router push
+class _AlertsScreenEmbed extends ConsumerWidget {
+  const _AlertsScreenEmbed();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final alertsAsync = ref.watch(alertsProvider);
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Service Alerts'),
+        leading: BackButton(onPressed: () => Navigator.of(context).pop()),
+      ),
+      body: alertsAsync.when(
+        data: (alerts) {
+          final delayed = alerts.where((a) => a.maxDelaySeconds >= 60).toList();
+          final onTime = alerts.where((a) => a.maxDelaySeconds < 60).toList();
+          if (alerts.isEmpty) {
+            return const Center(child: Text('No alerts at the moment'));
+          }
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              if (delayed.isNotEmpty) ...[
+                const _AlertSection(title: 'Disruptions', icon: Icons.warning_amber_rounded),
+                ...delayed.map((a) => _AlertBanner(alert: a)),
+                const SizedBox(height: 8),
+              ],
+              if (onTime.isNotEmpty) ...[
+                const _AlertSection(title: 'Good Service', icon: Icons.check_circle_outline),
+                ...onTime.map((a) => _AlertBanner(alert: a)),
+              ],
+            ],
+          );
+        },
+        loading: () => const Center(child: CircularProgressIndicator()),
+        error: (_, _) => const Center(child: Text('Could not load alerts')),
+      ),
+    );
+  }
+}
+
+class _AlertSection extends StatelessWidget {
+  final String title;
+  final IconData icon;
+  const _AlertSection({required this.title, required this.icon});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8, top: 4),
+      child: Row(children: [
+        Icon(icon, size: 13, color: Colors.white54),
+        const SizedBox(width: 6),
+        Text(title.toUpperCase(),
+            style: const TextStyle(
+                color: Colors.white54, fontSize: 11,
+                fontWeight: FontWeight.w700, letterSpacing: 0.8)),
+      ]),
+    );
+  }
+}
+
+class _AlertBanner extends StatelessWidget {
+  final dynamic alert;
+  const _AlertBanner({required this.alert});
+
+  @override
+  Widget build(BuildContext context) {
+    final isDelayed = alert.maxDelaySeconds >= 60;
+    final color = isDelayed ? const Color(0xFFE53935) : const Color(0xFF43A047);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(12),
+        border: Border(left: BorderSide(color: color, width: 4)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: alert.type.color,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(alert.displayLabel,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13)),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              isDelayed
+                  ? '${alert.affectedTrips} of ${alert.totalTrips} trips · +${alert.maxDelayLabel}'
+                  : '${alert.totalTrips} trips · On time',
+              style: TextStyle(
+                  color: isDelayed ? Colors.white : Colors.white70,
+                  fontSize: 13),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

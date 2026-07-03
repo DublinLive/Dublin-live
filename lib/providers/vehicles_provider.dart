@@ -43,15 +43,15 @@ class VehiclesNotifier extends AsyncNotifier<List<VehiclePosition>> {
       (_) => _refreshBuses(),
     );
     _dartTimer = Timer.periodic(
-      const Duration(seconds: 30),
+      const Duration(seconds: 10),
       (_) => _refreshDart(),
     );
     _railTimer = Timer.periodic(
-      const Duration(seconds: 30),
+      const Duration(seconds: 10),
       (_) => _refreshRail(),
     );
     _luasTimer = Timer.periodic(
-      const Duration(seconds: 45),
+      const Duration(seconds: 30),
       (_) => _refreshLuas(),
     );
 

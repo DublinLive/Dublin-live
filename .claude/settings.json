@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//Users/karthikpatil/Downloads/dublin-live/**)",
+      "Bash(flutter run *)"
+    ]
+  }
+}
