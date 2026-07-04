@@ -62,6 +62,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   Timer? _animTimer;
   Timer? _cameraDebounce;
 
+  // Padded viewport bounds — vehicle markers outside this box skip the
+  // per-tick glide update (still repositioned instantly on the next poll),
+  // so animating a full city-wide fleet stays cheap regardless of zoom.
+  double? _visSwLat, _visSwLng, _visNeLat, _visNeLng;
+
   bool _updating = false;
   bool _fetchingStops = false;
   bool _alertsDismissed = false;
@@ -567,6 +572,22 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       final lat = (camera.center.coordinates[1] as num).toDouble();
       final lng = (camera.center.coordinates[0] as num).toDouble();
 
+      final bounds = await _mapboxMap?.coordinateBoundsForCamera(
+        CameraOptions(center: camera.center, zoom: camera.zoom),
+      );
+      if (bounds != null) {
+        final swLat = (bounds.southwest.coordinates[1] as num).toDouble();
+        final swLng = (bounds.southwest.coordinates[0] as num).toDouble();
+        final neLat = (bounds.northeast.coordinates[1] as num).toDouble();
+        final neLng = (bounds.northeast.coordinates[0] as num).toDouble();
+        final padLat = (neLat - swLat) * 0.5;
+        final padLng = (neLng - swLng) * 0.5;
+        _visSwLat = swLat - padLat;
+        _visNeLat = neLat + padLat;
+        _visSwLng = swLng - padLng;
+        _visNeLng = neLng + padLng;
+      }
+
       // Neighbourhood name — update on every idle
       _fetchAreaName(lat, lng);
 
@@ -866,15 +887,6 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         final movedSq = dLat * dLat + dLng * dLng;
         final existingSeg = _snapshots[vehicle.vehicleId];
 
-        final isLerped = vehicle.routeType == RouteType.dart ||
-            vehicle.routeType == RouteType.rail ||
-            vehicle.routeType == RouteType.luasRed ||
-            vehicle.routeType == RouteType.luasGreen;
-        if (!isLerped) {
-          _currentAnimPos[vehicle.vehicleId] =
-              (vehicle.latitude, vehicle.longitude);
-          continue;
-        }
         if (movedSq < 0.000000018 && existingSeg != null) continue;
 
         final computedBearing = vehicle.bearing ??
@@ -954,8 +966,23 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       }
 
       _currentAnimPos[entry.key] = (lat, lng);
+
+      // With a city-wide fleet (1000+ buses), a per-vehicle platform call
+      // every tick for markers no one can see is wasted work — skip those
+      // and let the next poll snap them straight to their real position.
+      final swLat = _visSwLat, neLat = _visNeLat;
+      final swLng = _visSwLng, neLng = _visNeLng;
+      if (swLat != null &&
+          (lat < swLat || lat > neLat! || lng < swLng! || lng > neLng!)) {
+        continue;
+      }
+
       annotation.geometry = Point(coordinates: Position(lng, lat));
-      annotation.iconRotate = (seg.bearing - 90 + 360) % 360;
+      // Bus badges show a route number and stay upright — only arrow-style
+      // train/tram icons rotate to face the direction of travel.
+      if (seg.routeType != RouteType.bus) {
+        annotation.iconRotate = (seg.bearing - 90 + 360) % 360;
+      }
       updates.add(_annotationManager!.update(annotation).catchError((_) {}));
     }
 
