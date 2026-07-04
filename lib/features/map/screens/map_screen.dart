@@ -50,6 +50,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   final Map<String, PointAnnotation> _vehicleAnnotations = {};
   final Map<String, _LerpSegment> _snapshots = {};
   final Map<String, (double, double)> _currentAnimPos = {};
+  final Map<String, double> _currentBearing = {};
   final Map<String, BusStop> _annotationToStop = {};
 
   // ignore: prefer_final_fields
@@ -121,6 +122,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
 
         _annotationManager = await _mapboxMap!.annotations
             .createPointAnnotationManager();
+        // Bus badges are dense enough to always overlap at city zoom — never
+        // let Mapbox's label collision system hide a vehicle for it.
+        unawaited(_annotationManager!.setIconAllowOverlap(true));
+        unawaited(_annotationManager!.setTextAllowOverlap(true));
+        unawaited(_annotationManager!.setIconIgnorePlacement(true));
+        unawaited(_annotationManager!.setTextIgnorePlacement(true));
         _vehicleAnnotations.clear();
         _annotationToVehicle.clear();
         _imageCache.clear();
@@ -371,6 +378,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
 
     _annotationManager =
         await controller.annotations.createPointAnnotationManager();
+    unawaited(_annotationManager!.setIconAllowOverlap(true));
+    unawaited(_annotationManager!.setTextAllowOverlap(true));
+    unawaited(_annotationManager!.setIconIgnorePlacement(true));
+    unawaited(_annotationManager!.setTextIgnorePlacement(true));
 
     // Avatar is on top of everything
     _avatarAnnotationManager =
@@ -828,11 +839,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       await _annotationManager!.deleteAll();
       if (filtered.isEmpty) return;
 
-      final uniqueKeys = filtered.map((v) => '${v.routeId}_${v.routeType.name}').toSet();
+      final uniqueKeys = filtered.map(_iconKey).toSet();
       await Future.wait(
         uniqueKeys.map((k) {
-          final v = filtered.firstWhere(
-              (v) => '${v.routeId}_${v.routeType.name}' == k);
+          final v = filtered.firstWhere((v) => _iconKey(v) == k);
           return _ensureImage(v);
         }),
       );
@@ -849,24 +859,28 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           final isBus = v.routeType != RouteType.dart &&
               v.routeType != RouteType.rail &&
               !isLuas;
-          final rawBearing = isBus
-              ? 0.0
-              : (v.bearing ??
+          final rawBearing = _currentBearing[v.vehicleId] ??
+              (v.bearing ??
                   _computeBearing(
                       startLat, startLng, v.latitude, v.longitude));
-          // Side-view icon nose points RIGHT (east). Subtract 90° so the nose
-          // faces the actual direction of travel on the map.
+          // Train/tram icons are drawn nose-RIGHT (east), so offset by −90°
+          // to face the direction of travel. The bus wedge is drawn
+          // pointing straight up (north), so it needs no offset.
           final initBearing =
-              isBus ? 0.0 : (rawBearing - 90 + 360) % 360;
+              isBus ? rawBearing % 360 : (rawBearing - 90 + 360) % 360;
           return PointAnnotationOptions(
             geometry: Point(coordinates: Position(startLng, startLat)),
-            iconImage: '${v.routeId}_${v.routeType.name}',
+            iconImage: _iconKey(v),
             iconSize: isBus
-                ? (isMoving ? 1.5 : 1.2)
+                ? (isMoving ? 1.3 : 1.05)
                 : (isMoving ? 1.0 : 0.75),
             iconOpacity: isMoving ? 1.0 : 0.6,
             iconRotate: initBearing,
-            iconAnchor: isBus ? IconAnchor.BOTTOM : IconAnchor.CENTER,
+            iconAnchor: IconAnchor.CENTER,
+            textField: isBus ? _busLabel(v.routeId) : null,
+            textSize: isBus ? 13.0 : null,
+            textColor: isBus ? const Color(0xFF1B1B1B).toARGB32() : null,
+            textAnchor: isBus ? TextAnchor.CENTER : null,
           );
         }).toList(),
       );
@@ -906,6 +920,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           routeType: vehicle.routeType,
           startTime: DateTime.now(),
           durationMs: dur,
+          fromBearing: _currentBearing[vehicle.vehicleId] ?? computedBearing,
           bearing: computedBearing,
         );
       }
@@ -936,12 +951,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       final rawT = elapsedMs / seg.durationMs.toDouble();
 
       double lat, lng;
+      double bearingT; // 0..1 progress toward the segment's target heading
 
       if (rawT < 1.0) {
         // Smoothstep lerp between last known positions
         final ease = rawT * rawT * (3.0 - 2.0 * rawT);
         lat = seg.fromLat + (seg.toLat - seg.fromLat) * ease;
         lng = seg.fromLng + (seg.toLng - seg.fromLng) * ease;
+        bearingT = ease;
       } else {
         // Lerp finished — dead-reckon forward at same speed so train doesn't
         // freeze. Capped at 45s of extrapolation to avoid wandering too far.
@@ -955,6 +972,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         final speed = dist / durationSecs; // degrees per second
         lat = seg.toLat + (dLat / dist) * speed * extraSecs;
         lng = seg.toLng + (dLng / dist) * speed * extraSecs;
+        bearingT = 1.0;
       }
 
       if (seg.routeType == RouteType.dart) {
@@ -966,6 +984,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       }
 
       _currentAnimPos[entry.key] = (lat, lng);
+      // Shortest-path angle lerp so a heading change (e.g. 350°→10°) sweeps
+      // the short way around instead of spinning through 340°.
+      final bearing = _lerpAngleDeg(seg.fromBearing, seg.bearing, bearingT);
+      _currentBearing[entry.key] = bearing;
 
       // With a city-wide fleet (1000+ buses), a per-vehicle platform call
       // every tick for markers no one can see is wasted work — skip those
@@ -978,21 +1000,41 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       }
 
       annotation.geometry = Point(coordinates: Position(lng, lat));
-      // Bus badges show a route number and stay upright — only arrow-style
-      // train/tram icons rotate to face the direction of travel.
-      if (seg.routeType != RouteType.bus) {
-        annotation.iconRotate = (seg.bearing - 90 + 360) % 360;
-      }
+      // Train/tram icons are drawn nose-RIGHT (east) so they need a −90°
+      // offset; the bus wedge is drawn pointing straight up (north) already.
+      final rotateOffset = seg.routeType == RouteType.bus ? 0.0 : 90.0;
+      annotation.iconRotate = (bearing - rotateOffset + 360) % 360;
       updates.add(_annotationManager!.update(annotation).catchError((_) {}));
     }
 
     if (updates.isNotEmpty) await Future.wait(updates);
   }
 
+  // Shortest-path interpolation between two compass bearings (0–360°).
+  static double _lerpAngleDeg(double a, double b, double t) {
+    var diff = (b - a) % 360;
+    if (diff > 180) diff -= 360;
+    if (diff < -180) diff += 360;
+    final result = (a + diff * t) % 360;
+    return result < 0 ? result + 360 : result;
+  }
+
   // ── Badge image generation ──────────────────────────────────────────────────
 
+  // All buses share one directional icon (route number is a separate text
+  // layer) — every other vehicle type keeps its own per-route badge image.
+  static String _iconKey(VehiclePosition v) => v.routeType == RouteType.bus
+      ? 'bus_directional'
+      : '${v.routeId}_${v.routeType.name}';
+
+  static String _busLabel(String routeId) {
+    final parts = routeId.trim().split(RegExp(r'\s+'));
+    final raw = parts.length >= 2 ? parts[1] : parts[0];
+    return raw.length > 6 ? raw.substring(0, 6) : raw;
+  }
+
   Future<void> _ensureImage(VehiclePosition v) async {
-    final key = '${v.routeId}_${v.routeType.name}';
+    final key = _iconKey(v);
     if (_imageCache.containsKey(key)) return;
 
     try {
@@ -1042,7 +1084,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       case RouteType.luasGreen:
         _paintTramBadge(canvas, w, h, c, dark, label, fontSize);
       default:
-        _paintBusBadge(canvas, w, h, c, dark, label, fontSize);
+        _paintBusBadge(canvas, w, h, c, dark);
     }
 
 
@@ -1053,55 +1095,53 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   // ── Bus badge ───────────────────────────────────────────────────────────────
-  // Map-pin teardrop shape. Anchor is BOTTOM so the tip points to the vehicle.
-  // Pins do not rotate — direction is not shown (route number is the key info).
+  // A "puck" with a wedge/nose on top, drawn pointing straight up (north) in
+  // this canvas. Anchor is CENTER, so rotating iconRotate spins the wedge to
+  // face the direction of travel. The route number is a separate Mapbox text
+  // layer (not baked into this image) so it stays upright while the icon
+  // rotates underneath it.
 
   static void _paintBusBadge(Canvas canvas, double w, double h,
-      Color c, Color dark, String label, double fontSize) {
+      Color c, Color dark) {
     final cx = w / 2;
+    final cy = h / 2;
 
-    // Pin geometry
-    const circleR  = 26.0;   // radius of the round head
-    const circleCY = 30.0;   // Y centre of the head
-    const tipY     = 82.0;   // bottom tip (canvas anchor point)
-    const tailHW   = 12.0;   // half-width of tail where it leaves the circle
+    const r = 24.0; // circle radius
+    const noseH = 15.0; // wedge height above the circle
+    const noseHW = 11.0; // wedge half-width at its base
 
-    // ── Tail triangle (drawn first so circle overlaps the seam) ─────────────
-    final tailPath = Path()
-      ..moveTo(cx, tipY)
-      ..lineTo(cx - tailHW, circleCY + circleR - 5)
-      ..lineTo(cx + tailHW, circleCY + circleR - 5)
+    final noseBaseY = cy - r + 6;
+    final noseTipY = cy - r - noseH;
+    final nosePath = Path()
+      ..moveTo(cx, noseTipY)
+      ..lineTo(cx - noseHW, noseBaseY)
+      ..lineTo(cx + noseHW, noseBaseY)
       ..close();
 
-    // Shadow (tail + circle combined)
+    // Shadow (nose + circle combined)
     final shadowPath = Path()
-      ..addOval(Rect.fromCircle(
-          center: Offset(cx + 3, circleCY + 4), radius: circleR))
-      ..moveTo(cx + 3, tipY + 4)
-      ..lineTo(cx + 3 - tailHW, circleCY + circleR - 1)
-      ..lineTo(cx + 3 + tailHW, circleCY + circleR - 1)
+      ..addOval(Rect.fromCircle(center: Offset(cx + 2, cy + 3), radius: r))
+      ..moveTo(cx + 2, noseTipY + 3)
+      ..lineTo(cx + 2 - noseHW, noseBaseY + 3)
+      ..lineTo(cx + 2 + noseHW, noseBaseY + 3)
       ..close();
     canvas.drawPath(
       shadowPath,
       Paint()
-        ..color = Colors.black.withValues(alpha: 0.32)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9),
+        ..color = Colors.black.withValues(alpha: 0.30)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 8),
     );
 
-    // Tail fill
-    canvas.drawPath(tailPath, Paint()..color = c);
+    // Nose fill
+    canvas.drawPath(nosePath, Paint()..color = c);
 
-    // ── Circle head ──────────────────────────────────────────────────────────
-    // Dark border ring
-    canvas.drawCircle(Offset(cx, circleCY), circleR + 2,
-        Paint()..color = dark);
-    // Main colour fill
-    canvas.drawCircle(Offset(cx, circleCY), circleR,
-        Paint()..color = c);
+    // ── Circle body ────────────────────────────────────────────────────────
+    canvas.drawCircle(Offset(cx, cy), r + 2, Paint()..color = dark);
+    canvas.drawCircle(Offset(cx, cy), r, Paint()..color = c);
 
     // Subtle top-left highlight for depth
     canvas.drawArc(
-      Rect.fromCircle(center: Offset(cx, circleCY), radius: circleR - 5),
+      Rect.fromCircle(center: Offset(cx, cy), radius: r - 5),
       -math.pi * 1.15,
       math.pi * 0.55,
       false,
@@ -1111,32 +1151,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         ..style = PaintingStyle.stroke,
     );
 
-    // ── Inner white circle ───────────────────────────────────────────────────
-    canvas.drawCircle(Offset(cx, circleCY), circleR - 7,
-        Paint()..color = Colors.white);
-
-    // ── Route number ─────────────────────────────────────────────────────────
-    final innerR = circleR - 7;
-    final routeFontSize = label.length <= 2
-        ? 17.0
-        : label.length <= 3
-            ? 14.0
-            : 11.0;
-    final tp = TextPainter(
-      text: TextSpan(
-        text: label,
-        style: TextStyle(
-          color: dark,
-          fontSize: routeFontSize,
-          fontWeight: FontWeight.w900,
-          height: 1.0,
-          letterSpacing: label.length <= 2 ? 0.8 : 0.0,
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout(maxWidth: innerR * 2 - 4);
-    tp.paint(canvas,
-        Offset(cx - tp.width / 2, circleCY - tp.height / 2));
+    // Inner white disc — the route number text layer sits on top of this
+    canvas.drawCircle(Offset(cx, cy), r - 7, Paint()..color = Colors.white);
   }
 
   // ── Train badge ─────────────────────────────────────────────────────────────
@@ -1587,13 +1603,15 @@ class _LerpSegment {
     required this.routeType,
     required this.startTime,
     required this.durationMs,
+    required this.fromBearing,
     required this.bearing,
   });
   final double fromLat, fromLng, toLat, toLng;
   final RouteType routeType;
   final DateTime startTime;
   final int durationMs;
-  final double bearing;
+  final double fromBearing; // heading at segment start
+  final double bearing; // target heading to rotate toward
 }
 
 // ── DART track geometry ─────────────────────────────────────────────────────
